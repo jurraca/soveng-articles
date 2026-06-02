@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nostr Articles</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; background: #0f172a; color: #e2e8f0; }
+  h1 { font-size: 1.5rem; margin-bottom: 1rem; color: #fff; }
+  .controls { display: flex; gap: 16px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+  .controls label { cursor: pointer; font-size: 0.9rem; }
+  .tag-list { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+  .tag-item { background: #1e293b; padding: 4px 10px; border-radius: 6px; font-size: 0.85rem; cursor: pointer; user-select: none; border: 1px solid #334155; display: flex; align-items: center; gap: 6px; }
+  .tag-item:hover { border-color: #64748b; }
+  #articles { display: grid; gap: 16px; }
+  .article { background: #1e293b; border: 1px solid; border-radius: 8px; padding: 16px; display: flex; align-items: flex-start; }
+  .article img { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; background: #334155; flex-shrink: 0; }
+  .article h3 { margin: 0 0 6px; font-size: 1.1rem; color: #fff; }
+  .meta { font-size: 0.85rem; color: #94a3b8; display: flex; gap: 12px; flex-wrap: wrap; }
+  .loading { color: #94a3b8; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<h1>Nostr Articles</h1>
+<div class="loading" id="status">Connecting to relays...</div>
+
+<div id="app" style="display:none;">
+  <div class="controls">
+    <strong>Filter mode:</strong>
+    <label><input type="radio" name="mode" value="OR" checked> OR</label>
+    <label><input type="radio" name="mode" value="AND"> AND</label>
+  </div>
+  <div class="tag-list" id="tag-list"></div>
+  <div id="articles"></div>
+</div>
+
+<script>
+const state = {
+  events: [],
+  metadata: new Map(),
+  selectedTags: new Set(),
+  mode: 'OR'
+};
+
+const LIMIT = 21;
+
+function queryRelay(url, filter, max = LIMIT, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    const events = [];
+    let closed = false;
+    const ws = new WebSocket(url);
+    const subId = Math.random().toString(36).slice(2, 10);
+    const timer = setTimeout(() => cleanup(), timeoutMs);
+
+    function cleanup() {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      try { ws.send(JSON.stringify(["CLOSE", subId])); ws.close(); } catch (e) {}
+      resolve(events);
+    }
+
+    ws.onopen = () => ws.send(JSON.stringify(["REQ", subId, filter]));
+    ws.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg[0] === "EVENT" && msg[2]) {
+          events.push(msg[2]);
+          if (events.length >= max) cleanup();
+        }
+      } catch (err) {}
+    };
+    ws.onerror = ws.onclose = cleanup;
+  });
+}
+
+function getTags(ev) {
+  return ev.tags.filter(t => t[0] === 't').map(t => String(t[1]));
+}
+function getTitle(ev) {
+  const tag = ev.tags.find(t => t[0] === 'title');
+  if (tag && tag[1]) return tag[1];
+  const first = ev.content.split('\n')[0].trim();
+  return first ? first.slice(0, 80) : 'Untitled';
+}
+function escapeHtml(str) {
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderTags() {
+  const counts = {};
+  state.events.forEach(ev => {
+    getTags(ev).forEach(tag => {
+      counts[tag] = (counts[tag] || 0) + 1;
+    });
+  });
+
+  const box = document.getElementById('tag-list');
+  box.innerHTML = '';
+
+  Object.entries(counts)
+    .sort((a, b) => b[1] - a[1])
+    .forEach(([tag, count]) => {
+      const label = document.createElement('label');
+      label.className = 'tag-item';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = tag;
+      cb.checked = state.selectedTags.has(tag);
+      cb.addEventListener('change', () => {
+        cb.checked ? state.selectedTags.add(tag) : state.selectedTags.delete(tag);
+        renderArticles();
+      });
+      label.appendChild(cb);
+      label.append(` #${escapeHtml(tag)} (${count})`);
+      box.appendChild(label);
+    });
+}
+
+function renderArticles() {
+  const box = document.getElementById('articles');
+  box.innerHTML = '';
+
+  const filtered = state.events.filter(ev => {
+    if (state.selectedTags.size === 0) return true;
+    const tags = new Set(getTags(ev));
+    if (state.mode === 'OR') return [...state.selectedTags].some(t => tags.has(t));
+    return [...state.selectedTags].every(t => tags.has(t));
+  });
+
+  if (filtered.length === 0) {
+    box.innerHTML = '<div class="loading">No articles match the selected tags.</div>';
+    return;
+  }
+
+  filtered.forEach(ev => {
+    const profile = state.metadata.get(ev.pubkey) || {};
+    const name = profile.name || profile.display_name || ev.pubkey.slice(0, 12) + '...';
+    const pic = profile.picture || '';
+    const date = new Date(ev.created_at * 1000).toLocaleString();
+
+    const card = document.createElement('div');
+    card.className = 'article';
+    card.innerHTML = `
+      <img src="${escapeHtml(pic)}" alt="" onerror="this.style.display='none'">
+      <div>
+        <h3>${escapeHtml(getTitle(ev))}</h3>
+        <div class="meta">
+          <span>${escapeHtml(name)}</span>
+          <span>${date}</span>
+        </div>
+      </div>
+    `;
+    box.appendChild(card);
+  });
+}
+
+(async function init() {
+  const relays = [
+    'wss://relay.damus.io',
+    'wss://nos.lol'
+  ];
+
+  // Fetch articles
+  const results = await Promise.all(relays.map(r => queryRelay(r, { kinds: [30023], limit: LIMIT }, LIMIT, 6000)));
+  const seen = new Set();
+  const events = [];
+  for (const batch of results) {
+    for (const ev of batch) {
+      if (!seen.has(ev.id)) {
+        seen.add(ev.id);
+        events.push(ev);
+      }
+    }
+  }
+  events.sort((a, b) => b.created_at - a.created_at);
+  state.events = events.slice(0, LIMIT);
+
+  // author metadata
+  const pubkeys = [...new Set(state.events.map(e => e.pubkey))];
+  if (pubkeys.length) {
+    const metaResults = await Promise.all(relays.map(r => queryRelay(r, { kinds: [0], authors: pubkeys }, pubkeys.length, 5000)));
+    for (const batch of metaResults) {
+      for (const ev of batch) {
+        if (state.metadata.has(ev.pubkey)) continue;
+        try { state.metadata.set(ev.pubkey, JSON.parse(ev.content)); } catch (e) {}
+      }
+    }
+  }
+
+  document.getElementById('status').style.display = 'none';
+  document.getElementById('app').style.display = '';
+
+  // filter toggle
+  document.querySelectorAll('input[name="mode"]').forEach(radio => {
+    radio.addEventListener('change', (e) => {
+      state.mode = e.target.value;
+      renderArticles();
+    });
+  });
+
+  renderTags();
+  renderArticles();
+})();
+</script>
+</body>
+</html>
+
